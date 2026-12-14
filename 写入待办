@@ -1,0 +1,20 @@
+#!/bin/zsh
+set -euo pipefail
+
+project_dir=${0:A:h}
+app_dir="$project_dir/待办提醒.app"
+program="$app_dir/Contents/MacOS/TodoReminder"
+
+if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
+    exec "$program" --help
+fi
+
+if [[ $# -gt 1 ]]; then
+    print -u2 -- '用法：写入待办 <文件路径或 ->'
+    exit 2
+fi
+
+"$program" --import "${1:--}"
+if [[ -z "${TODO_REMINDER_HOME:-}" ]]; then
+    open -g -a "$app_dir" || print -u2 -- '事项已保存，请手动打开待办提醒。'
+fi

@@ -1,0 +1,24 @@
+#!/bin/zsh
+set -euo pipefail
+
+project_dir=${0:A:h}
+app_dir="$project_dir/待办提醒.app"
+stage_dir="$(mktemp -d "${TMPDIR:-/tmp}/todo-app-build.XXXXXX")"
+trap 'rm -rf -- "$stage_dir"' EXIT
+target="$(uname -m)-apple-macos14.0"
+sdk_dir="$(xcode-select -p)/SDKs/MacOSX.sdk"
+if [[ ! -d "$sdk_dir" ]]; then
+    sdk_dir="$(xcrun --sdk macosx --show-sdk-path)"
+fi
+
+swiftc -sdk "$sdk_dir" -module-cache-path "$stage_dir/ModuleCache" \
+    -target "$target" -O -module-name TodoReminder \
+    "$project_dir"/Sources/*.swift \
+    -o "$stage_dir/TodoReminder"
+
+mkdir -p "$app_dir/Contents/MacOS"
+cp "$project_dir/Info.plist" "$app_dir/Contents/Info.plist"
+mv "$stage_dir/TodoReminder" "$app_dir/Contents/MacOS/TodoReminder"
+codesign --force --sign - "$app_dir"
+codesign --verify --strict "$app_dir"
+print -r -- "$app_dir"

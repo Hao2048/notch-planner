@@ -1,0 +1,17 @@
+#!/bin/zsh
+set -euo pipefail
+setopt extendedglob
+cd "${0:A:h:h}"
+stage="$(mktemp -d "${TMPDIR:-/tmp}/first-hover.XXXXXX")"
+trap 'rm -rf -- "$stage"' EXIT
+app="$stage/FirstHover.app"
+mkdir -p "$app/Contents/MacOS"
+cp Info.plist "$app/Contents/Info.plist"
+plutil -replace CFBundleIdentifier -string local.codex.first-hover-test "$app/Contents/Info.plist"
+swiftc -sdk "$(xcode-select -p)/SDKs/MacOSX.sdk" -target "$(uname -m)-apple-macos14.0" \
+    -module-cache-path "${SWIFT_MODULE_CACHE:-$stage/Modules}" \
+    Sources/*.swift~Sources/main.swift Tests/FirstHover.swift -o "$app/Contents/MacOS/TodoReminder"
+codesign --force --sign - "$app"
+open -n -W "$app"
+cat "$stage/result.txt"
+grep -qx PASS "$stage/result.txt"

@@ -1,0 +1,26 @@
+# 本地日程、待办与锁文件
+/数据/
+待办.json
+*.lock
+
+# macOS 和本地构建
+.DS_Store
+*.app/
+*.dSYM/
+.build/
+DerivedData/
+xcuserdata/
+*.xcuserstate
+
+# 本地配置和凭据
+.env
+.env.*
+*.pem
+*.p12
+*.key
+
+# 只保留已核对的示例截图
+/预览/*
+!/预览/会议悬停.png
+!/预览/待办悬停.png
+!/预览/灵动岛展开.png

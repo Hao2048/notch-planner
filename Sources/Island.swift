@@ -59,7 +59,7 @@ extension IslandLayout {
 }
 
 // The island hugs the top edge with two small inward curves around the camera.
-private struct IslandShape: Shape {
+struct IslandShape: Shape {
     let attached: Bool
 
     func path(in rect: CGRect) -> Path {

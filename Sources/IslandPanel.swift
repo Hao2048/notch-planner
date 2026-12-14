@@ -1,5 +1,26 @@
 import AppKit
 import SwiftUI
+import QuartzCore
+
+// The hosting view always lays out at its final size. Only this outer layer
+// reveals the content, so a transition never moves the header or scales text.
+private final class IslandCanvas: NSView {
+    override var isFlipped: Bool { true }
+    let reveal = CAShapeLayer()
+
+    init(host: NSView, size: CGSize) {
+        super.init(frame: CGRect(origin: .zero, size: size))
+        wantsLayer = true
+        reveal.fillColor = NSColor.black.cgColor
+        reveal.opacity = 0
+        layer?.mask = reveal
+        host.frame = bounds
+        host.autoresizingMask = [.width, .height]
+        addSubview(host)
+    }
+
+    required init?(coder: NSCoder) { fatalError("IslandCanvas is created in code") }
+}
 
 @MainActor
 private final class IslandWindow: NSPanel {
@@ -31,8 +52,94 @@ private final class IslandWindow: NSPanel {
         let host = IslandHost(rootView: content)
         host.sizingOptions = []
         host.safeAreaRegions = []
-        contentView = host
+        contentView = IslandCanvas(host: host, size: frame.size)
         setFrame(frame, display: false)
+    }
+
+    private(set) var isPresented = false
+    private var sequence = 0
+
+    // Read what is actually on screen when an animation is interrupted.
+    var revealedSize: CGSize {
+        guard let canvas = contentView as? IslandCanvas else { return .zero }
+        let mask = canvas.reveal
+        return (mask.presentation()?.path ?? mask.path)?.boundingBoxOfPath.size ?? .zero
+    }
+
+    func present(_ frame: NSRect, layout: IslandLayout, from source: CGSize? = nil) {
+        guard !isPresented || self.frame != frame else { return }
+        let start = isVisible ? revealedSize : source
+        isPresented = true
+        ignoresMouseEvents = false
+        if self.frame != frame { setFrame(frame, display: false) }
+        contentView?.layoutSubtreeIfNeeded()
+        animateReveal(layout: layout, start: start)
+        if !isVisible { orderFrontRegardless() }
+    }
+
+    func dismiss(layout: IslandLayout, crossfade: Bool = false) {
+        guard isPresented else { return }
+        isPresented = false
+        // During the exit, the window is only a visual; clicks go through to the desktop.
+        ignoresMouseEvents = true
+        animateReveal(layout: layout, start: revealedSize, crossfade: crossfade)
+    }
+
+    private func animateReveal(layout: IslandLayout, start: CGSize?, crossfade: Bool = false) {
+        guard let canvas = contentView as? IslandCanvas else { return }
+        let mask = canvas.reveal
+        let opening = isPresented
+        let full = frame.size
+        let attached = layout.cutout > 0
+        let resting = CGSize(width: attached ? layout.cutout : 96,
+                             height: attached ? layout.barHeight - 4 : 20)
+        let reducedMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        let fadeOnly = reducedMotion || crossfade
+        let initial = start.flatMap { $0.width > 0 && $0.height > 0 ? $0 : nil } ?? resting
+        let oldOpacity = isVisible ? (mask.presentation()?.opacity ?? mask.opacity) : 0
+        let duration: CFTimeInterval = fadeOnly ? 0.12 : opening ? (canBecomeKey ? 0.30 : 0.24) : 0.18
+
+        func outline(_ size: CGSize) -> CGPath {
+            let path = IslandShape(attached: attached).path(in: CGRect(origin: .zero, size: size)).cgPath
+            var shift = CGAffineTransform(translationX: (full.width - size.width) / 2, y: 0)
+            return path.copy(using: &shift) ?? path
+        }
+
+        let first = outline(reducedMotion ? full : initial)
+        // During handoff to the editor, fade the preview at its current extent.
+        let last = crossfade ? first : outline(opening || reducedMotion ? full : resting)
+        sequence += 1
+        let current = sequence
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        mask.removeAllAnimations()
+        mask.frame = canvas.bounds
+        mask.path = last
+        mask.opacity = opening ? 1 : 0
+        CATransaction.setCompletionBlock { [weak self] in
+            Task { @MainActor in
+                guard let self, self.sequence == current else { return }
+                if self.isPresented { self.invalidateShadow() }
+                else { self.orderOut(nil) }
+            }
+        }
+        if !fadeOnly {
+            let shape = CABasicAnimation(keyPath: "path")
+            shape.fromValue = first
+            shape.toValue = last
+            shape.duration = duration
+            shape.timingFunction = opening
+                ? CAMediaTimingFunction(controlPoints: 0.2, 0.84, 0.28, 1)
+                : CAMediaTimingFunction(controlPoints: 0.42, 0, 0.66, 1)
+            mask.add(shape, forKey: "outline")
+        }
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = oldOpacity
+        fade.toValue = mask.opacity
+        fade.duration = opening ? min(duration, 0.135) : duration
+        fade.timingFunction = CAMediaTimingFunction(name: opening ? .easeOut : .easeIn)
+        mask.add(fade, forKey: "fade")
+        CATransaction.commit()
     }
 }
 
@@ -49,11 +156,12 @@ final class IslandPanel {
     private var tracker: Timer?
     private var outsideSince: TimeInterval?
     private var waitForExit = false
+    private var resumingAtCenter = false
     private var keyboardSession = false
     private var summaryItems: [Todo] = []
 
-    var isOpen: Bool { editor.isVisible }
-    var visiblePreview: IslandMode? { preview.isVisible ? model.mode : nil }
+    var isOpen: Bool { editor.isPresented }
+    var visiblePreview: IslandMode? { preview.isPresented ? model.mode : nil }
 
     init(board: TodoBoard, screen: NSScreen) {
         self.board = board
@@ -72,12 +180,12 @@ final class IslandPanel {
         guard tracker == nil else { return }
         // A hidden window receives no tracking events. Check the cursor position only;
         // no invisible overlay intercepts clicks and no input monitoring permission is needed.
-        let timer = Timer(timeInterval: 0.055, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: 0.04, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
                 self?.track(NSEvent.mouseLocation, at: ProcessInfo.processInfo.systemUptime)
             }
         }
-        timer.tolerance = 0.012
+        timer.tolerance = 0.008
         RunLoop.main.add(timer, forMode: .default)
         tracker = timer
     }
@@ -89,18 +197,21 @@ final class IslandPanel {
         guard layout != model.layout else { return }
         waitForExit = false
         model.layout = layout
-        if preview.isVisible { resizePreview() }
-        editor.setFrame(model.layout.frame(.open), display: isOpen)
+        if preview.isPresented { resizePreview() }
+        if isOpen { editor.present(layout.frame(.open), layout: layout) }
     }
 
     func expand(fromPointer: Bool = false) {
         let selection = visiblePreview ?? .compact
-        hidePreview()
+        let source = preview.isPresented ? preview.revealedSize : nil
+        let target = model.layout.frame(.open)
         outsideSince = nil
-        keyboardSession = !fromPointer && !editor.frame.contains(NSEvent.mouseLocation)
+        keyboardSession = !fromPointer && !target.contains(NSEvent.mouseLocation)
         board.refresh()
         NSApp.activate()
+        editor.present(target, layout: model.layout, from: source)
         editor.makeKeyAndOrderFront(nil)
+        preview.dismiss(layout: model.layout, crossfade: true)
         if fromPointer {
             NotificationCenter.default.post(name: .previewSelection, object: selection)
         }
@@ -117,17 +228,8 @@ final class IslandPanel {
         outsideSince = nil
         keyboardSession = false
         NotificationCenter.default.post(name: .hidePlanner, object: nil)
-        editor.orderOut(nil)
+        editor.dismiss(layout: model.layout)
         if NSApp.isActive { NSApp.deactivate() }
-    }
-
-    private func hidePreview() {
-        if preview.isVisible { preview.orderOut(nil) }
-        // A hidden panel must never replay a closing animation on the next hover.
-        var transaction = Transaction(animation: nil)
-        transaction.disablesAnimations = true
-        withTransaction(transaction) { model.mode = .compact }
-        outsideSince = nil
     }
 
     func track(_ point: NSPoint, at time: TimeInterval) {
@@ -148,21 +250,32 @@ final class IslandPanel {
             if !trigger.contains(point) { waitForExit = false }
             return
         }
-        if !preview.isVisible {
-            guard trigger.contains(point) else { return }
+        if !preview.isPresented {
+            let reversing = preview.isVisible && model.frame.contains(point)
+            guard trigger.contains(point) || reversing else { return }
             refreshSummary()
-            // Reserve the entire destination before the first visible frame. The
-            // pointer may already be in the list by the next sample.
-            model.mode = model.layout.previewMode(at: point, current: .compact)
-            preview.setFrame(model.frame, display: true)
-            preview.orderFrontRegardless()
+            let wing = model.layout.previewMode(at: point, current: .compact)
+            resumingAtCenter = reversing && trigger.contains(point) && wing == .compact
+            if reversing {
+                // Do not collapse a still-visible list while crossing the camera.
+                if wing != .compact { model.mode = wing }
+            } else {
+                var transaction = Transaction(animation: nil)
+                transaction.disablesAnimations = true
+                withTransaction(transaction) { model.mode = wing }
+            }
+            resizePreview()
             outsideSince = nil
             return
         }
-        let desired = model.layout.previewMode(at: point, current: model.mode)
+        let hit = model.layout.previewMode(at: point, current: resumingAtCenter ? .compact : model.mode)
+        let desired = resumingAtCenter && hit == .compact ? model.mode : hit
+        if hit != .compact || !trigger.contains(point) {
+            resumingAtCenter = false
+        }
         let destination = model.layout.frame(desired, rows: model.summary.previewRows)
         guard destination.contains(point) || trigger.contains(point) else {
-            if departed(at: time) { hidePreview() }
+            if departed(at: time) { preview.dismiss(layout: model.layout) }
             return
         }
         outsideSince = nil
@@ -177,7 +290,7 @@ final class IslandPanel {
     }
 
     private func departed(at time: TimeInterval) -> Bool {
-        if let outsideSince { return time - outsideSince >= 0.13 }
+        if let outsideSince { return time - outsideSince >= 0.08 }
         outsideSince = time
         return false
     }
@@ -188,9 +301,6 @@ final class IslandPanel {
     }
 
     private func resizePreview() {
-        let target = model.frame
-        guard target != preview.frame else { return }
-        preview.setFrame(target, display: true)
-        preview.invalidateShadow()
+        preview.present(model.frame, layout: model.layout)
     }
 }

@@ -1,8 +1,10 @@
 import AppKit
 import SwiftUI
 
+enum IslandTool { case recording, memo }
+
 enum IslandMode: Hashable {
-    case compact, meetings, tasks, open
+    case compact, meetings, tasks, open, live, memo
 }
 
 struct IslandLayout: Equatable {
@@ -24,12 +26,17 @@ struct IslandLayout: Equatable {
         bodyHeight = min(550, max(460, top - screen.visibleFrame.minY - barHeight - 12))
     }
 
+    let toolsHeight: CGFloat = 58
+    var headerWidth: CGFloat { cutout + 230 }
+
     func size(_ mode: IslandMode, rows: Int = 0) -> CGSize {
         switch mode {
-        case .compact: return CGSize(width: cutout + 230, height: barHeight)
+        case .compact: return CGSize(width: max(402, headerWidth), height: barHeight + toolsHeight)
         case .meetings, .tasks:
-            return CGSize(width: max(402, cutout + 230), height: barHeight + 115 + CGFloat(max(0, min(3, rows) - 1)) * 32)
-        case .open: return CGSize(width: 558, height: barHeight + bodyHeight)
+            return CGSize(width: max(402, cutout + 230), height: barHeight + toolsHeight + 115 + CGFloat(max(0, min(3, rows) - 1)) * 32)
+        case .live: return CGSize(width: headerWidth, height: barHeight)
+        case .memo: return CGSize(width: 558, height: barHeight + 256)
+        case .open: return CGSize(width: 558, height: barHeight + min(bodyHeight, rows > 0 ? CGFloat(rows) : 324))
         }
     }
 
@@ -42,14 +49,14 @@ struct IslandLayout: Equatable {
 extension IslandLayout {
     var trigger: NSRect {
         // Include the last screen pixel and a narrow strip just under the camera.
-        frame(.compact).insetBy(dx: 0, dy: 5)
+        NSRect(x: centerX - headerWidth / 2, y: top - barHeight, width: headerWidth, height: barHeight)
     }
 
     func previewMode(at point: NSPoint, current: IslandMode) -> IslandMode {
         let dx = point.x - centerX
         // Allow a diagonal move from the camera into either list between samples.
         // Once a list is open, reading below the header must not switch sides.
-        let allowance: CGFloat = current == .compact ? 28 : 5
+        let allowance: CGFloat = current == .compact ? 12 : 5
         if point.y < top - barHeight - allowance { return current }
         let middle = max(21, cutout / 2)
         if dx < -middle { return .meetings }
@@ -91,14 +98,12 @@ struct IslandSummary {
     let meetings: [Todo]
     let tasks: [Todo]
     let next: Schedule?
-    let drafts: Int
     let now: Date
 
     init(items: [Todo], now: Date) {
         self.now = now
         let active = items.filter { $0.state == .active }
         tasks = active.filter { $0.schedule == nil }.sorted { $0.priority.rawValue < $1.priority.rawValue }
-        drafts = items.filter { $0.state == .draft }.count
         meetings = active.filter { ($0.schedule?.end ?? .distantPast) > now }
             .sorted { ($0.schedule?.start ?? .distantFuture) < ($1.schedule?.start ?? .distantFuture) }
         next = meetings.lazy.compactMap(\.schedule).first { $0.start >= now }
@@ -124,6 +129,12 @@ final class IslandState: ObservableObject {
     @Published var mode: IslandMode = .compact
     @Published var layout: IslandLayout
     @Published var summary: IslandSummary
+    var editorHeight = 324 {
+        didSet { if editorHeight != oldValue { resizeEditor() } }
+    }
+    var resizeEditor: () -> Void = {}
+    var editorFrame: NSRect { layout.frame(.open, rows: editorHeight) }
+    var openTool: (IslandTool) -> Void = { _ in }
     var toggle: () -> Void = {}
 
     init(layout: IslandLayout, items: [Todo]) {
@@ -135,6 +146,7 @@ final class IslandState: ObservableObject {
 }
 
 extension Notification.Name {
+    static let quickMemo = Notification.Name("quickMemo")
     static let previewSelection = Notification.Name("previewSelection")
 }
 
@@ -142,13 +154,45 @@ extension Notification.Name {
 struct IslandEditor: View {
     @ObservedObject var island: IslandState
     @ObservedObject var board: TodoBoard
+    @ObservedObject private var book = Notebook.shared
+    @State private var unsaved = false
     @State private var input = ""
     @State private var sheet: PanelSheet?
+
+    @ViewBuilder private var moduleStatus: some View {
+        switch board.module {
+        case .calendar:
+            let events = board.todos.filter { $0.schedule?.covers(board.day) == true }
+            let pending = events.filter { $0.state == .active }.count
+            Label(events.isEmpty ? "暂无日程" : pending == 0 ? "日程已完成" : "剩余日程 \(pending)/\(events.count)",
+                  systemImage: "calendar").foregroundStyle(.orange)
+        case .tasks:
+            let tasks = board.todos.filter { $0.schedule == nil }
+            let done = tasks.filter { $0.state == .done }.count
+            HStack(spacing: 6) {
+                ZStack {
+                    Circle().stroke(.white.opacity(0.18), lineWidth: 2)
+                    Circle().trim(from: 0, to: CGFloat(done) / CGFloat(max(1, tasks.count)))
+                        .stroke(.mint, style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                        .rotationEffect(.degrees(-90))
+                }.frame(width: 13, height: 13)
+                Text(tasks.isEmpty ? "暂无待办" : "完成 \(done)/\(tasks.count)")
+            }.help("全部待办完成进度")
+        case .notes:
+            Label(unsaved ? "未保存" : book.noteStatus, systemImage: unsaved ? "exclamationmark.circle" : "note.text")
+                .foregroundStyle(.yellow)
+        case .audio:
+            Label(book.requesting ? "授权中" : "录音 \(book.clips.count) 条", systemImage: "waveform")
+                .foregroundStyle(.red)
+        }
+    }
 
     var body: some View {
         VStack(spacing: 0) {
             HStack {
                 Menu {
+                    Button("批量导入") { sheet = .batch }
+                        .keyboardShortcut("i").disabled(sheet != nil || unsaved)
                     Text("展开或收起  ⌃⇧空格")
                     Divider()
                     Button("退出待办提醒") { NSApp.terminate(nil) }
@@ -157,45 +201,51 @@ struct IslandEditor: View {
                 }
                 .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
                 .accessibilityLabel("更多选项")
-                Button {
-                    sheet = .batch
-                } label: {
-                    Label("批量导入", systemImage: "tray.and.arrow.down")
-                        .frame(height: 30).contentShape(Rectangle())
+                TimelineView(.periodic(from: .now, by: 30)) { tick in
+                    let info = IslandSummary(items: board.todos, now: tick.date)
+                    HStack(spacing: 5) {
+                        Image(systemName: info.next == nil ? "clock" : "calendar").foregroundStyle(.orange)
+                        if let next = info.next {
+                            Text(info.day(next.start) + " " + next.start.clockTime)
+                        } else if !info.meetings.isEmpty { Text("日程进行中") }
+                        else { Text(tick.date, format: .dateTime.hour().minute()) }
+                    }.monospacedDigit().lineLimit(1).help("下一场日程或当前时间")
                 }
-                .padding(.leading, 6)
-                .buttonStyle(.plain)
-                .help("批量导入  ⌘I")
-                .keyboardShortcut("i").disabled(sheet != nil)
-                Spacer()
+                Spacer(minLength: island.layout.cutout)
+                if book.recorder != nil { RecordControl(book: book) }
+                else { moduleStatus.lineLimit(1).monospacedDigit() }
                 Button(action: island.toggle) {
-                    HStack(spacing: 6) {
-                        Text("收起")
-                        Image(systemName: "chevron.up")
-                    }
-                    .frame(height: 30).contentShape(Rectangle())
+                    Image(systemName: "chevron.up").frame(width: 24, height: 30).contentShape(Rectangle())
                 }.buttonStyle(.plain).help("收起灵动岛  Esc")
             }
             .foregroundStyle(.white.opacity(0.75))
             .font(.system(size: 12, weight: .medium))
             .padding(.horizontal, 24)
             .frame(height: island.layout.barHeight)
-            ScrollViewReader { proxy in
-                TodoPanelView(board: board, quickTitle: $input, sheet: $sheet)
-                    .onReceive(NotificationCenter.default.publisher(for: .previewSelection)) { selection in
-                        guard sheet == nil, input.isEmpty, let mode = selection.object as? IslandMode else { return }
-                        if mode == .meetings, let event = island.summary.meetings.first?.schedule {
-                            board.section = .active
-                            board.show(max(Date(), event.start))
-                        } else if mode == .tasks && !island.summary.tasks.isEmpty {
-                            board.section = .active
-                        } else {
-                            return
-                        }
-                        // Wait for a changed section or day to install its scroll view.
-                        DispatchQueue.main.async { proxy.scrollTo(mode, anchor: .top) }
-                    }
+            if !book.error.isEmpty {
+                HStack {
+                    Text(book.error).foregroundStyle(.orange)
+                    Button("关闭") { book.error = "" }
+                }.font(.caption).padding(8)
             }
+            TodoPanelView(board: board, quickTitle: $input, sheet: $sheet, unsaved: $unsaved,
+                          record: { island.openTool(.recording) }, resize: { island.editorHeight = $0 })
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .previewSelection)) { event in
+            guard sheet == nil, !unsaved else { return }
+            if event.object as? IslandTool == .memo { board.module = .notes }
+            else if let mode = event.object as? IslandMode {
+                if mode == .tasks { board.module = .tasks }
+                else if mode == .meetings {
+                    board.module = .calendar
+                    if let event = island.summary.meetings.first?.schedule { board.show(max(Date(), event.start)) }
+                }
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .quickMemo)) { _ in
+            guard sheet == nil, !unsaved else { NSSound.beep(); return }
+            book.lastNote = nil
+            board.module = .notes
         }
         .padding(.horizontal, 7)
         .background(IslandSurface(tint: .white, strength: 0.038))
@@ -236,25 +286,36 @@ struct IslandPreview: View {
         let detailed = island.mode != .compact
         let calendar = island.mode == .meetings
         let size = island.frame.size
-        return Button(action: island.toggle) {
-            // AppKit owns the window size. Keep the header pinned to its top
-            // and never interpolate a second, independently centred frame.
-            VStack(spacing: 0) {
-                summary(data)
-                    .frame(width: island.layout.size(.compact).width, height: island.layout.barHeight)
+        return VStack(spacing: 0) {
+            if island.mode == .live {
+                LiveBadge(island: island)
+            } else {
+                Button(action: island.toggle) {
+                    summary(data)
+                        .frame(width: island.layout.headerWidth, height: island.layout.barHeight)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel("\(data.stamp)，\(data.tasks.count) 项待办，点击展开")
+                HStack(spacing: 10) {
+                    IslandShortcut(tool: .recording, island: island)
+                    IslandShortcut(tool: .memo, island: island)
+                }
+                .padding(.horizontal, 24)
+                .padding(.top, 4)
+                .frame(height: island.layout.toolsHeight)
                 if detailed {
-                    pages(data, calendar: calendar, size: size)
-                        .transition(.identity)
+                    Button(action: island.toggle) {
+                        pages(data, calendar: calendar, size: size)
+                            .contentShape(Rectangle())
+                    }
+                    .transition(.identity)
                 }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-            .background(.black)
-            .islandOutline(attached: island.layout.cutout > 0)
-            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("\(data.stamp)，\(data.meetings.count) 场会议，\(data.tasks.count) 项待办，点击展开")
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .background(.black)
+        .islandOutline(attached: island.layout.cutout > 0)
         .foregroundStyle(.white)
         .preferredColorScheme(.dark)
     }
@@ -263,7 +324,7 @@ struct IslandPreview: View {
     // without inserting a third view or briefly superimposing two text labels.
     private func pages(_ data: IslandSummary, calendar: Bool, size: CGSize) -> some View {
         let width = size.width
-        let height = size.height - island.layout.barHeight
+        let height = size.height - island.layout.barHeight - island.layout.toolsHeight
         return HStack(spacing: 0) {
             page(data, calendar: true).frame(width: width, height: height)
             page(data, calendar: false).frame(width: width, height: height)
@@ -293,7 +354,6 @@ struct IslandPreview: View {
             HStack(spacing: 6) {
                 Image(systemName: "checklist").foregroundStyle(theme.reminders)
                 Text("待办 \(data.tasks.count)").monospacedDigit()
-                if data.drafts > 0 { Circle().fill(.orange).frame(width: 5, height: 5) }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .modifier(Wing(active: island.mode == .tasks, tint: theme.reminders))
@@ -379,5 +439,58 @@ struct IslandPreview: View {
         }
         .padding(.horizontal, 28).padding(.bottom, 14)
         .multilineTextAlignment(.leading)
+    }
+}
+
+private struct IslandShortcut: View {
+    let tool: IslandTool
+    let island: IslandState
+    @ObservedObject private var book = Notebook.shared
+    @State private var hovered = false
+
+    var body: some View {
+        let audio = tool == .recording
+        let tint: Color = audio ? .pink : .yellow
+        return Button { island.openTool(tool) } label: {
+            HStack(spacing: 8) {
+                Image(systemName: audio ? "waveform" : "square.and.pencil")
+                    .foregroundStyle(tint)
+                Text(audio ? (book.recorder == nil ? "录音" : "录音中") : "备忘录")
+                Spacer()
+                Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.secondary)
+            }
+            .font(.system(size: 13, weight: .semibold))
+            .padding(.horizontal, 14).frame(height: 36)
+            .background(tint.opacity(hovered ? 0.26 : 0.12), in: Capsule())
+            .contentShape(Rectangle())
+        }
+        .onHover { hovered = $0 }
+        .animation(.easeOut(duration: 0.12), value: hovered)
+    }
+}
+
+private struct LiveBadge: View {
+    let island: IslandState
+    @ObservedObject private var book = Notebook.shared
+    @Environment(\.accessibilityReduceMotion) private var reduce
+    var body: some View {
+        Button { island.openTool(.recording) } label: {
+            HStack(spacing: 0) {
+                HStack(spacing: 6) {
+                    Image(systemName: "waveform").symbolEffect(.variableColor.iterative, isActive: !reduce)
+                    Text(book.requesting ? "授权中" : "录音中")
+                }.frame(maxWidth: .infinity)
+                Color.clear.frame(width: island.layout.cutout)
+                TimelineView(.periodic(from: .now, by: 0.5)) { _ in
+                    let t = Int(book.recorder?.currentTime ?? 0)
+                    HStack(spacing: 6) {
+                        Text(String(format: "%02d:%02d", t / 60, t % 60)).monospacedDigit()
+                        Image(systemName: "stop.circle.fill").font(.system(size: 16))
+                    }
+                }.frame(maxWidth: .infinity)
+            }
+            .font(.system(size: 12, weight: .semibold, design: .rounded))
+            .foregroundStyle(.red).frame(maxHeight: .infinity).contentShape(Rectangle())
+        }.disabled(book.requesting).help("点击停止并保存录音").accessibilityLabel("停止并保存录音")
     }
 }

@@ -24,15 +24,16 @@ enum Priority: Int, Codable, CaseIterable, Identifiable {
     }
 }
 
-enum TodoState: String, Codable, CaseIterable {
-    case active, draft, done
+enum TodoState: String, Codable {
+    case active, done
 
-    var label: String {
-        switch self {
-        case .active: return "安排"
-        case .draft: return "待审核"
-        case .done: return "已完成"
-        }
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let value = try container.decode(String.self)
+        // Older imports used "draft" for items awaiting approval.
+        if value == "draft" { self = .active }
+        else if let state = Self(rawValue: value) { self = state }
+        else { throw DecodingError.dataCorruptedError(in: container, debugDescription: "未知事项状态") }
     }
 }
 
@@ -43,6 +44,7 @@ struct Todo: Identifiable, Codable, Equatable {
     var state: TodoState
     var remindAt: Date?
     var schedule: Schedule?
+    var completedAt: Date?
 }
 
 enum TodoError: LocalizedError {
@@ -204,7 +206,7 @@ enum TodoImport {
                 }
                 schedule = try Schedule(start: timestamp(start), end: timestamp(end), line: index + 1)
             }
-            return try Todo(title: title, priority: priority, state: .draft,
+            return try Todo(title: title, priority: priority, state: .active,
                             remindAt: entry.remindAt.map(timestamp), schedule: schedule)
         }
     }
@@ -225,7 +227,7 @@ enum TodoImport {
             title = title.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !title.isEmpty else { return nil }
             let schedule = try Schedule.extract(from: &title, day: day, line: index + 1)
-            return Todo(title: title, priority: priority, state: .draft, schedule: schedule)
+            return Todo(title: title, priority: priority, state: .active, schedule: schedule)
         }
     }
 }

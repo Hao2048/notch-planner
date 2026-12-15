@@ -7,6 +7,7 @@ import UserNotifications
 private final class TodoApplication: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
     private let board = TodoBoard()
     private var panel: IslandPanel?
+    private var memoKey: EventHotKeyRef?
     private var hotkey: EventHotKeyRef?
     private var hotkeyHandler: EventHandlerRef?
     private var localHotkey: Any?
@@ -25,6 +26,8 @@ private final class TodoApplication: NSObject, NSApplicationDelegate, UNUserNoti
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        Notebook.shared.stop()
+        if let memoKey { UnregisterEventHotKey(memoKey) }
         if let localHotkey { NSEvent.removeMonitor(localHotkey) }
         if let hotkey { UnregisterEventHotKey(hotkey) }
         if let hotkeyHandler { RemoveEventHandler(hotkeyHandler) }
@@ -47,7 +50,7 @@ private final class TodoApplication: NSObject, NSApplicationDelegate, UNUserNoti
         Task { @MainActor in
             self.showPanel()
             if let item = self.board.todos.first(where: { "todo." + $0.id.uuidString == identifier }) {
-                self.board.section = item.state
+                self.board.module = item.schedule == nil ? .tasks : .calendar
                 if let event = item.schedule { self.board.show(event.start) }
             }
         }
@@ -102,10 +105,21 @@ private final class TodoApplication: NSObject, NSApplicationDelegate, UNUserNoti
         let context = Unmanaged.passUnretained(self).toOpaque()
         let handlerStatus = InstallEventHandler(
             GetApplicationEventTarget(),
-            { _, _, context in
+            { _, event, context in
                 guard let context else { return OSStatus(eventNotHandledErr) }
                 let app = Unmanaged<TodoApplication>.fromOpaque(context).takeUnretainedValue()
-                Task { @MainActor in app.toggle() }
+                var key = EventHotKeyID()
+                guard GetEventParameter(event, EventParamName(kEventParamDirectObject),
+                    EventParamType(typeEventHotKeyID), nil, MemoryLayout<EventHotKeyID>.size, nil, &key) == noErr
+                    else { return OSStatus(eventNotHandledErr) }
+                let memo = key.id == 2
+                Task { @MainActor in
+                    if memo {
+                        if app.panel == nil { app.buildPanel() }
+                        app.panel?.expand(tool: .memo)
+                        NotificationCenter.default.post(name: .quickMemo, object: nil)
+                    } else { app.toggle() }
+                }
                 return noErr
             },
             1, &event, context, &hotkeyHandler
@@ -113,6 +127,10 @@ private final class TodoApplication: NSObject, NSApplicationDelegate, UNUserNoti
         guard handlerStatus == noErr else {
             board.hotkeyAvailable = false
             return
+        }
+        if RegisterEventHotKey(UInt32(kVK_ANSI_M), UInt32(controlKey | shiftKey),
+            EventHotKeyID(signature: 0x544F444F, id: 2), GetApplicationEventTarget(), 0, &memoKey) != noErr {
+            Notebook.shared.error = "⌃⇧M 已被占用，请从灵动岛打开备忘录。"
         }
         let identifier = EventHotKeyID(signature: 0x544F444F, id: 1)
         let status = RegisterEventHotKey(
@@ -167,7 +185,7 @@ case "--import":
             : Data(contentsOf: URL(fileURLWithPath: arguments[1]))
         let batch = try TodoImport.parse(data)
         try TodoStorage().change { $0.append(contentsOf: batch) }
-        print("已写入 \(batch.count) 项待审核事项。")
+        print("已写入 \(batch.count) 项事项。")
     } catch {
         fputs("导入失败。\(error.localizedDescription)\n", stderr)
         exit(1)

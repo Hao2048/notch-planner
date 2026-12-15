@@ -10,10 +10,17 @@ struct TodoPanelView: View {
     @Environment(\.colorScheme) private var appearance
     @Binding var quickTitle: String
     @Binding var sheet: PanelSheet?
+    @Binding var unsaved: Bool
+    let record: () -> Void
+    let resize: (Int) -> Void
+    @State private var completedOpen = false
     @Namespace private var selection
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hoveredID: UUID?
     @Environment(\.accessibilityShowButtonShapes) private var showAllControls
+    @ObservedObject private var book = Notebook.shared
+    @State private var exiting: Set<UUID> = []
+    @State private var fading: Set<UUID> = []
     @State private var calendarOpen = false
     @FocusState private var entryFocused: Bool
 
@@ -37,12 +44,15 @@ struct TodoPanelView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(theme.surface)
+        .onChange(of: preferredHeight, initial: true) { resize(preferredHeight) }
+        .onChange(of: board.day) { completedOpen = false }
+        .onChange(of: history.isEmpty) { if history.isEmpty { completedOpen = false } }
         .onReceive(NotificationCenter.default.publisher(for: .hidePlanner)) { _ in
             calendarOpen = false
             entryFocused = false
         }
         .onReceive(NotificationCenter.default.publisher(for: .focusPlanner)) { _ in
-            if sheet == nil { entryFocused = true }
+            if sheet == nil && (board.module == .tasks || board.module == .calendar) { entryFocused = true }
         }
     }
 
@@ -50,8 +60,28 @@ struct TodoPanelView: View {
         VStack(spacing: 0) {
             VStack(spacing: 0) {
                 HStack(spacing: 8) {
-                    if board.section == .active {
+                    switch board.module {
+                    case .audio:
+                        heading("录音记录", count: 0)
+                        icon("folder", "打开录音文件夹") {
+                            do {
+                                try FileManager.default.createDirectory(at: book.audio, withIntermediateDirectories: true)
+                                NSWorkspace.shared.open(book.audio)
+                            } catch { book.error = error.localizedDescription }
+                        }
+                    case .notes:
+                        heading("备忘录", count: book.files.count)
+                    case .tasks:
+                        heading(completedOpen ? "已完成" : "待办事项", count: items.count)
+                        if !history.isEmpty { historyButton }
+                        Button { TaskExport.save(board) } label: {
+                            Label("导出", systemImage: "square.and.arrow.up")
+                                .font(.system(size: 12, weight: .medium)).frame(height: 26)
+                        }.buttonStyle(.plain).foregroundStyle(theme.accent)
+                            .help("将全部待办导出为 CSV")
+                    case .calendar:
                         dateTitle
+                        if !history.isEmpty { historyButton }
                         if !Calendar.current.isDateInToday(board.day) {
                             Button("今天") { board.show(Date()) }
                                 .buttonStyle(.plain).font(.system(size: 12, weight: .medium))
@@ -59,8 +89,6 @@ struct TodoPanelView: View {
                                 .padding(.horizontal, 9).padding(.vertical, 5)
                                 .background(theme.accent.opacity(0.12), in: Capsule())
                         }
-                    } else {
-                        heading(board.section.label, count: board.visibleTodos.count)
                     }
                     Spacer(minLength: 4)
                     toolbar
@@ -70,11 +98,24 @@ struct TodoPanelView: View {
                     Text("快捷键已被占用，请点击灵动岛展开。")
                         .font(.caption).foregroundStyle(theme.muted).padding(.bottom, 8)
                 }
-                if board.section == .active { weekPicker }
+                if board.module == .calendar { weekPicker }
             }
             .background(theme.header)
             theme.line.frame(height: 0.5).padding(.horizontal, 24)
-            content.id(board.section)
+            switch board.module {
+            case .notes:
+                NotebookView(book: book, unsaved: $unsaved)
+            case .audio:
+                clipList.frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .onAppear { entryFocused = false; book.reload() }
+                Button(action: record) {
+                    Label(book.recorder == nil ? "开始录音" : "停止并保存", systemImage: book.recorder == nil ? "record.circle" : "stop.circle.fill")
+                        .font(.headline).foregroundStyle(.red).padding(.horizontal, 18).padding(.vertical, 10)
+                        .background(.red.opacity(0.12), in: Capsule())
+                }.buttonStyle(.plain).disabled(book.requesting).padding(.vertical, 16)
+            case .calendar, .tasks:
+                content.id(board.module)
+            }
             if let notice = board.notice {
                 HStack {
                     Image(systemName: "exclamationmark.circle")
@@ -95,43 +136,41 @@ struct TodoPanelView: View {
                 .padding(.vertical, 7)
                 .background(theme.accentPlate)
             }
-            if board.section == .draft && !board.visibleTodos.isEmpty {
-                let ids = Set(board.visibleTodos.map(\.id))
-                HStack {
-                    Text("点击标题可修改内容和时间").foregroundStyle(theme.muted)
-                    Spacer()
-                    Button("确认加入 \(ids.count) 项") {
-                        board.dismissUndo()
-                        board.approveDrafts(ids)
-                    }
-                    .buttonStyle(PanelButton(primary: true))
-                }
-                .padding(16)
-            } else {
-                quickEntry
-            }
+            if !completedOpen && (board.module == .tasks || board.module == .calendar) { quickEntry }
         }
-        .frame(minWidth: 485, minHeight: 460)
+        .onChange(of: board.module) { completedOpen = false; calendarOpen = false }
+        .onReceive(NotificationCenter.default.publisher(for: .previewSelection)) { _ in completedOpen = false }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(theme.surface.ignoresSafeArea())
         .foregroundStyle(theme.ink)
         .tint(theme.accent)
     }
 
+    @ViewBuilder private var clipList: some View {
+        if book.clips.isEmpty {
+            ContentUnavailableView("暂无录音", systemImage: "waveform",
+                                   description: Text("录音结束后会自动保存在这里"))
+        } else {
+            ScrollView {
+                LazyVStack(spacing: 0) {
+                    ForEach(book.clips, id: \.self) { url in
+                        ClipRow(url: url, book: book)
+                        Divider().padding(.leading, 44)
+                    }
+                }.padding(.horizontal, 26).padding(.vertical, 8)
+            }
+        }
+    }
+
     private var toolbar: some View {
         HStack(spacing: 0) {
-            ForEach(TodoState.allCases, id: \.self) { section in
-                let selected = section == board.section
-                let count = board.count(section)
-                Button { board.section = section } label: {
-                    HStack(spacing: 4) {
-                        Text(section.label)
-                        if section == .draft && count > 0 {
-                            Text(String(count)).font(.caption.bold()).foregroundStyle(theme.accent)
-                        }
-                    }
+            ForEach(PlannerModule.allCases, id: \.self) { section in
+                let selected = section == board.module
+                Button { board.module = section } label: {
+                    Text(section.rawValue).lineLimit(1)
                     .font(.system(size: 13, weight: selected ? .semibold : .regular))
                     .foregroundStyle(selected ? theme.ink : theme.muted)
-                    .padding(.horizontal, 13)
+                    .padding(.horizontal, 9)
                     .frame(height: 28)
                     .background {
                         if selected {
@@ -147,9 +186,10 @@ struct TodoPanelView: View {
                 .accessibilityAddTraits(selected ? [.isSelected] : [])
             }
         }
+        .disabled(unsaved)
         .padding(3)
         .background(theme.ink.opacity(0.055), in: Capsule())
-        .animation(reduceMotion ? nil : .snappy(duration: 0.22), value: board.section)
+        .animation(reduceMotion ? nil : .snappy(duration: 0.22), value: board.module)
     }
 
     private var dateTitle: some View {
@@ -221,98 +261,66 @@ struct TodoPanelView: View {
         .accessibilityAddTraits(selected ? [.isSelected] : [])
     }
 
-    @ViewBuilder
+    private var history: [Todo] {
+        board.todos.reversed().filter {
+            $0.state == .done && !exiting.contains($0.id) &&
+                (board.module == .calendar ? $0.schedule?.covers(board.day) == true : $0.schedule == nil)
+        }
+    }
+
+    private var items: [Todo] {
+        if completedOpen { return history }
+        return board.module == .calendar ? board.events(including: exiting) : board.tasks(including: exiting)
+    }
+
+    private var preferredHeight: Int {
+        if sheet != nil { return 550 }
+        let extra = (board.notice != nil || board.deleted != nil ? 46 : 0) + (book.error.isEmpty ? 0 : 50)
+        let height: Int
+        switch board.module {
+        case .notes: height = 256
+        case .audio: height = 148 + max(148, book.clips.count * 62)
+        case .calendar, .tasks:
+            let calendar = board.module == .calendar
+            let rows = items.reduce(0) { $0 + (calendar ? 64 : completedOpen || $1.remindAt != nil ? 60 : 44) }
+            let header = calendar ? 128 : 56
+            height = header + (completedOpen ? 0 : 82) + 24 + max(calendar ? 100 : 88, rows)
+        }
+        return min(400, height) + extra
+    }
+
+    private var historyButton: some View {
+        Button {
+            withAnimation(reduceMotion ? nil : .smooth(duration: 0.18)) { completedOpen.toggle() }
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: completedOpen ? "chevron.left" : "checkmark.circle")
+                Text(completedOpen ? "返回" : "已完成 \(history.count)")
+            }
+            .font(.system(size: 12, weight: .medium)).lineLimit(1)
+            .foregroundStyle(completedOpen ? theme.accent : theme.muted)
+            .padding(.horizontal, 9).frame(height: 26)
+            .background(theme.ink.opacity(0.065), in: Capsule())
+        }.buttonStyle(.plain)
+    }
+
     private var content: some View {
-        let active = board.section == .active
-        let events = active ? board.events : []
-        let tasks = active ? board.tasks : []
-        let history = active ? [] : board.visibleTodos
-        if events.isEmpty && tasks.isEmpty && history.isEmpty {
-            emptyState
-        } else {
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 0) {
-                    if active {
-                        HStack {
-                            sectionTitle("日程", icon: "calendar", count: events.count, color: theme.calendar)
-                            Spacer()
-                            Button { newSchedule() } label: {
-                                Label("新建日程", systemImage: "plus")
-                                    .foregroundStyle(theme.accent)
-                                    .font(.system(size: 13, weight: .medium))
-                                    .frame(height: 27)
-                            }
-                            .buttonStyle(.plain).keyboardShortcut("n")
+        let calendar = board.module == .calendar
+        return ScrollView {
+            VStack(alignment: .leading, spacing: 0) {
+                if items.isEmpty {
+                    HStack(spacing: 8) {
+                        Image(systemName: calendar ? "calendar" : "checkmark.circle")
+                            .foregroundStyle(calendar ? theme.calendar : theme.reminders)
+                        Text(calendar ? "当天暂无日程" : "暂无待办").foregroundStyle(theme.muted)
+                        if calendar {
+                            Button("新建日程") { newSchedule() }.buttonStyle(.plain).foregroundStyle(theme.accent)
                         }
-                        .padding(.bottom, 5)
-                        .id(IslandMode.meetings)
-                        if events.isEmpty {
-                            Text("这天还没有日程").foregroundStyle(theme.muted)
-                                .padding(.leading, 28).padding(.vertical, 8)
-                        }
-                        ForEach(events) { item in row(item) }
-                        HStack {
-                            sectionTitle("待办", icon: "checklist", count: tasks.count, color: theme.reminders)
-                            Spacer()
-                            if tasks.count > 1 {
-                                Label("按优先级", systemImage: "arrow.down")
-                                    .font(.caption).foregroundStyle(theme.muted)
-                            }
-                        }
-                        .padding(.top, 22)
-                        .padding(.bottom, 7)
-                        .id(IslandMode.tasks)
-                        if tasks.isEmpty {
-                            Text("暂无待办").foregroundStyle(theme.muted).padding(.leading, 28).padding(.vertical, 8)
-                        }
-                        ForEach(tasks) { item in row(item) }
-                    } else {
-                        ForEach(history) { item in row(item) }
-                    }
+                    }.frame(maxWidth: .infinity, minHeight: calendar ? 100 : 88)
                 }
-                .padding(.horizontal, 26).padding(.vertical, 16)
-            }
-            .id(board.section == .active ? board.day : Date.distantPast)
-        }
-    }
-
-    private var emptyState: some View {
-        let active = board.section == .active
-        let draft = board.section == .draft
-        let day = Calendar.current.isDateInToday(board.day) ? "今天" : board.day.shortDay
-        return VStack(spacing: 0) {
-            CalendarMark(theme: theme, symbol: draft ? "arrow.down" : "checkmark")
-            Text(active ? day + "还没有安排" : (draft ? "没有待审核的事项" : "还没有完成的事项"))
-                .font(.system(size: 17, weight: .semibold))
-                .padding(.top, 14)
-            if active {
-                Button { newSchedule() } label: {
-                    Label("新建日程", systemImage: "plus")
-                }
-                .buttonStyle(PanelButton(primary: true)).keyboardShortcut("n")
-                .padding(.top, 15)
-            } else if draft {
-                Text("批量导入后，你可以在这里逐条修改或删除。")
-                    .foregroundStyle(theme.muted).padding(.top, 8)
-                Button("导入清单") { sheet = .batch }
-                    .buttonStyle(PanelButton(primary: true)).padding(.top, 16)
-            } else {
-                Text("勾选完成的日程和待办会显示在这里。")
-                    .foregroundStyle(theme.muted).padding(.top, 8)
-            }
-        }
-        .padding(.vertical, 12)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-
-    private func sectionTitle(_ name: String, icon: String, count: Int, color: Color) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: icon).font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(color).frame(width: 20)
-            Text(name).font(.system(size: 16, weight: .semibold))
-            Text(String(count)).font(.system(size: 14, weight: .semibold, design: .rounded)).foregroundStyle(color)
-        }
-        .accessibilityAddTraits(.isHeader)
+                ForEach(items) { item in row(item) }
+            }.padding(.horizontal, 26).padding(.vertical, 12)
+        }.id(calendar ? board.day : Date.distantPast).id(completedOpen)
     }
 
     private func heading(_ name: String, count: Int) -> some View {
@@ -329,7 +337,7 @@ struct TodoPanelView: View {
     private func eventTime(_ event: Schedule) -> some View {
         let overnight = !Calendar.current.isDate(event.start, inSameDayAs: event.end)
         return VStack(alignment: .leading, spacing: 3) {
-            if board.section != .active || overnight {
+            if overnight {
                 Text(overnight ? event.start.shortDay + " – " + event.end.shortDay : event.start.shortDay)
                     .font(.caption).foregroundStyle(theme.muted)
             }
@@ -345,13 +353,39 @@ struct TodoPanelView: View {
         .fixedSize(horizontal: false, vertical: true)
     }
 
+    private func toggleCompletion(_ item: Todo) {
+        guard item.state == .active, !reduceMotion else {
+            board.toggle(item.id)
+            return
+        }
+        guard !exiting.contains(item.id) else { return }
+        // Commit immediately. Keep only the row visible for the checkmark and exit.
+        withAnimation(.easeOut(duration: 0.13)) {
+            _ = exiting.insert(item.id)
+            board.toggle(item.id)
+        }
+        guard board.todos.contains(where: { $0.id == item.id && $0.state == .done }) else {
+            exiting.remove(item.id)
+            return
+        }
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(150))
+            withAnimation(.easeIn(duration: 0.17)) { _ = fading.insert(item.id) }
+            try? await Task.sleep(for: .milliseconds(170))
+            withAnimation(.smooth(duration: 0.2)) { _ = exiting.remove(item.id) }
+            try? await Task.sleep(for: .milliseconds(220))
+            fading.remove(item.id)
+        }
+    }
+
     private func row(_ item: Todo) -> some View {
         let event = item.schedule
         let completed = item.state == .done
+        let leaving = exiting.contains(item.id)
         let hovered = hoveredID == item.id
         return HStack(spacing: 10) {
-            if item.state != .draft {
-                Button { board.toggle(item.id) } label: {
+            Group {
+                Button { toggleCompletion(item) } label: {
                     Image(systemName: completed ? "checkmark.circle.fill" : "circle")
                         .font(.system(size: 18, weight: .regular))
                         .foregroundStyle(completed ? theme.accent : theme.muted.opacity(0.85))
@@ -372,8 +406,15 @@ struct TodoPanelView: View {
                             .foregroundStyle(completed ? theme.muted : theme.ink)
                             .strikethrough(completed)
                             .fixedSize(horizontal: false, vertical: true)
-                        if let event, !completed { eventInfo(event, item: item) }
-                        if let reminder = item.remindAt, !completed {
+                        if completed && !leaving {
+                            Group {
+                                if let stamp = item.completedAt {
+                                    Text("完成于 ") + Text(stamp, format: .dateTime.year().month().day().hour().minute().second())
+                                } else { Text("完成时间未记录") }
+                            }.font(.caption).foregroundStyle(theme.muted)
+                        }
+                        if let event, !completed || leaving { eventInfo(event, item: item) }
+                        if let reminder = item.remindAt, !completed || leaving {
                             Label(reminder.shortDay + " " + reminder.clockTime, systemImage: "bell")
                                 .font(.caption).foregroundStyle(theme.muted)
                         }
@@ -385,7 +426,7 @@ struct TodoPanelView: View {
             }
             .buttonStyle(.plain)
             .help("编辑名称、时间和提醒")
-            if event == nil && !completed {
+            if event == nil && (!completed || leaving) {
                 Menu {
                     ForEach(Priority.allCases) { priority in
                         Button(priority.label + "优先级") { board.updatePriority(priority, for: item.id) }
@@ -401,8 +442,8 @@ struct TodoPanelView: View {
                 .help("调整优先级").accessibilityLabel("优先级" + item.priority.label)
             }
             icon("trash", "删除 " + item.title) { board.delete(item.id) }
-                .opacity(hovered || item.state == .draft || showAllControls ? 1 : 0)
-                .allowsHitTesting(hovered || item.state == .draft || showAllControls)
+                .opacity(hovered || showAllControls ? 1 : 0)
+                .allowsHitTesting(hovered || showAllControls)
         }
         .padding(.vertical, event == nil ? 6 : 9)
         .padding(.horizontal, 7)
@@ -418,11 +459,15 @@ struct TodoPanelView: View {
             Button("删除", role: .destructive) { board.delete(item.id) }
         }
         .padding(.horizontal, -7)
+        .disabled(leaving)
+        .opacity(leaving && fading.contains(item.id) ? 0 : 1)
+        .offset(x: leaving && fading.contains(item.id) ? 12 : 0)
+        .transition(.opacity)
     }
 
     @ViewBuilder
     private func eventInfo(_ event: Schedule, item: Todo) -> some View {
-        if let clash = board.conflicts(event, excluding: item.id, includeDrafts: item.state == .draft).first {
+        if let clash = board.conflicts(event, excluding: item.id).first {
             Text("与「\(clash.title)」时间重叠")
                 .font(.caption).foregroundStyle(theme.priority(.high)).lineLimit(2)
         }
@@ -457,11 +502,14 @@ struct TodoPanelView: View {
     private var quickEntry: some View {
         let empty = quickTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         return HStack(spacing: 11) {
-            Button { newSchedule() } label: {
-                Image(systemName: "calendar.badge.plus").font(.system(size: 18, weight: .medium))
+            Button {
+                if board.module == .calendar { newSchedule() }
+                else { sheet = .edit(Todo(title: quickTitle, priority: .normal, state: .active), creating: true) }
+            } label: {
+                Image(systemName: board.module == .calendar ? "calendar.badge.plus" : "plus.circle").font(.system(size: 18, weight: .medium))
                     .foregroundStyle(theme.calendar).frame(width: 23, height: 33)
-            }.buttonStyle(.plain).help("新建日程  ⌘N").accessibilityLabel("新建日程")
-            TextField("", text: $quickTitle, prompt: Text("新待办，或输入「14:00-15:00 周会」").foregroundColor(theme.muted))
+            }.buttonStyle(.plain).keyboardShortcut("n").help("新建  ⌘N").accessibilityLabel("新建" + board.module.rawValue)
+            TextField("", text: $quickTitle, prompt: Text(board.module == .calendar ? "输入「14:00-15:00 周会」" : "添加待办…").foregroundColor(theme.muted))
                 .textFieldStyle(.plain)
                 .font(.system(size: 14))
                 .focused($entryFocused)

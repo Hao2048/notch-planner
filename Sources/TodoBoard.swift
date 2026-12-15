@@ -2,10 +2,14 @@ import AppKit
 import SwiftUI
 import UserNotifications
 
+enum PlannerModule: String, CaseIterable {
+    case calendar = "日程", tasks = "待办", notes = "备忘录", audio = "录音"
+}
+
 @MainActor
 final class TodoBoard: ObservableObject {
     @Published private(set) var todos: [Todo] = []
-    @Published var section: TodoState = .active
+    @Published var module: PlannerModule = .calendar
     @Published var notice: String?
     @Published var day = Calendar.current.startOfDay(for: Date())
     @Published private(set) var deleted: Todo?
@@ -39,24 +43,19 @@ final class TodoBoard: ObservableObject {
         }
     }
 
-    var events: [Todo] {
-        ordered(todos.filter { $0.state == .active && $0.schedule?.covers(day) == true })
+    func events(including exiting: Set<UUID>) -> [Todo] {
+        ordered(todos.filter { ($0.state == .active || exiting.contains($0.id)) && $0.schedule?.covers(day) == true })
     }
 
-    var tasks: [Todo] {
-        ordered(todos.filter { $0.state == .active && $0.schedule == nil })
+    func tasks(including exiting: Set<UUID>) -> [Todo] {
+        ordered(todos.filter { ($0.state == .active || exiting.contains($0.id)) && $0.schedule == nil })
     }
 
-    func conflicts(_ schedule: Schedule, excluding id: UUID, includeDrafts: Bool) -> [Todo] {
+    func conflicts(_ schedule: Schedule, excluding id: UUID) -> [Todo] {
         todos.filter {
-            $0.id != id && ($0.state == .active || (includeDrafts && $0.state == .draft))
+            $0.id != id && $0.state == .active
                 && $0.schedule?.overlaps(schedule) == true
         }
-    }
-
-    var visibleTodos: [Todo] {
-        let items = todos.filter { $0.state == section }
-        return section == .done ? Array(items.reversed()) : ordered(items)
     }
 
     func refresh() {
@@ -68,13 +67,8 @@ final class TodoBoard: ObservableObject {
             }
             let updated = try storage.read()
             if updated != todos || !loaded {
-                let existing = Set(todos.map(\.id))
-                let isNewDraft = updated.contains { item in
-                    item.state == .draft && !existing.contains(item.id)
-                }
                 todos = updated
                 loaded = true
-                if isNewDraft { section = .draft }
                 reconcileReminders()
             }
         } catch {
@@ -88,13 +82,14 @@ final class TodoBoard: ObservableObject {
             if creating {
                 items.append(todo)
             } else if let index = items.firstIndex(where: { $0.id == todo.id }) {
-                let state = items[index].state
+                let original = items[index]
                 items[index] = todo
-                items[index].state = state
+                items[index].state = original.state
+                items[index].completedAt = original.completedAt
             }
         }
         if saved && todo.state == .active {
-            section = .active
+            module = todo.schedule == nil ? .tasks : .calendar
             if let event = todo.schedule { show(event.start) }
         }
         return saved
@@ -108,27 +103,21 @@ final class TodoBoard: ObservableObject {
     func importBatch(_ text: String, day: Date = Date()) throws -> Int {
         let batch = try TodoImport.parse(text, day: day)
         todos = try storage.change { $0.append(contentsOf: batch) }
-        section = .draft
+        if let event = batch.compactMap(\.schedule).first {
+            module = .calendar
+            show(event.start)
+        } else { module = .tasks }
+        reconcileReminders()
         notice = nil
         return batch.count
     }
 
-    func approveDrafts(_ ids: Set<UUID>) {
-        let firstEvent = visibleTodos.first { ids.contains($0.id) && $0.schedule != nil }?.schedule
-        if change({ items in
-            for index in items.indices where ids.contains(items[index].id) && items[index].state == .draft {
-                items[index].state = .active
-            }
-        }) {
-            if let firstEvent { show(firstEvent.start) }
-            section = todos.contains { $0.state == .draft } ? .draft : .active
-        }
-    }
-
     func toggle(_ id: UUID) {
         change { items in
-            guard let index = items.firstIndex(where: { $0.id == id }), items[index].state != .draft else { return }
-            items[index].state = items[index].state == .active ? .done : .active
+            guard let index = items.firstIndex(where: { $0.id == id }) else { return }
+            let completing = items[index].state == .active
+            items[index].state = completing ? .done : .active
+            items[index].completedAt = completing ? Date() : nil
         }
     }
 
@@ -156,7 +145,7 @@ final class TodoBoard: ObservableObject {
             }
         }) {
             deleted = nil
-            section = item.state
+            module = item.schedule == nil ? .tasks : .calendar
             if let event = item.schedule { show(event.start) }
         }
     }

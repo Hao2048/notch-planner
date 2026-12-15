@@ -120,7 +120,7 @@ struct EditSheet: View {
                     }
                 }
                 if let event = try? Schedule(start: start, end: end),
-                   let clash = board.conflicts(event, excluding: todo.id, includeDrafts: todo.state == .draft).first {
+                   let clash = board.conflicts(event, excluding: todo.id).first {
                     Label("与「\(clash.title)」时间重叠", systemImage: "clock.badge.exclamationmark")
                         .foregroundStyle(theme.priority(.high)).lineLimit(3)
                 }

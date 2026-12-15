@@ -153,6 +153,7 @@ final class IslandPanel {
     private let board: TodoBoard
     private let preview: IslandWindow
     private let editor: IslandWindow
+    private let recordingActive: @MainActor () -> Bool
     private var tracker: Timer?
     private var outsideSince: TimeInterval?
     private var waitForExit = false
@@ -163,12 +164,31 @@ final class IslandPanel {
     var isOpen: Bool { editor.isPresented }
     var visiblePreview: IslandMode? { preview.isPresented ? model.mode : nil }
 
-    init(board: TodoBoard, screen: NSScreen) {
+    init(board: TodoBoard, screen: NSScreen,
+         recordingActive: @escaping @MainActor () -> Bool = { Notebook.shared.recorder != nil || Notebook.shared.requesting },
+         toggleAudio: @escaping @MainActor () -> Void = { Notebook.shared.toggleRecording() }) {
+        self.recordingActive = recordingActive
         self.board = board
         let layout = IslandLayout(screen: screen)
         model = IslandState(layout: layout, items: board.todos)
         preview = IslandWindow(frame: layout.frame(.compact), content: IslandPreview(island: model), interactive: false)
         editor = IslandWindow(frame: layout.frame(.open), content: IslandEditor(island: model, board: board), interactive: true)
+        model.resizeEditor = { [weak self] in
+            guard let self, self.isOpen else { return }
+            self.editor.present(self.model.editorFrame, layout: self.model.layout)
+        }
+        model.openTool = { [weak self] tool in
+            guard let self else { return }
+            if tool == .recording {
+                let stopping = self.recordingActive()
+                toggleAudio()
+                if !stopping {
+                    self.collapse()
+                    self.model.mode = .live
+                    self.resizePreview()
+                }
+            } else { self.expand(fromPointer: true, tool: tool) }
+        }
         model.toggle = { [weak self] in
             guard let self else { return }
             if self.isOpen { self.collapse() } else { self.expand(fromPointer: true) }
@@ -198,13 +218,14 @@ final class IslandPanel {
         waitForExit = false
         model.layout = layout
         if preview.isPresented { resizePreview() }
-        if isOpen { editor.present(layout.frame(.open), layout: layout) }
+        if isOpen { editor.present(model.editorFrame, layout: layout) }
     }
 
-    func expand(fromPointer: Bool = false) {
+    func expand(fromPointer: Bool = false, tool: IslandTool? = nil) {
         let selection = visiblePreview ?? .compact
         let source = preview.isPresented ? preview.revealedSize : nil
-        let target = model.layout.frame(.open)
+
+        let target = model.editorFrame
         outsideSince = nil
         keyboardSession = !fromPointer && !target.contains(NSEvent.mouseLocation)
         board.refresh()
@@ -212,14 +233,16 @@ final class IslandPanel {
         editor.present(target, layout: model.layout, from: source)
         editor.makeKeyAndOrderFront(nil)
         preview.dismiss(layout: model.layout, crossfade: true)
-        if fromPointer {
+        if let tool {
+            NotificationCenter.default.post(name: .previewSelection, object: tool)
+        } else if fromPointer {
             NotificationCenter.default.post(name: .previewSelection, object: selection)
         }
         NotificationCenter.default.post(name: .focusPlanner, object: nil)
     }
 
     func didResignActive() {
-        if keyboardSession { collapse() }
+        if keyboardSession && NSApp.modalWindow == nil { collapse() }
     }
 
     func collapse() {
@@ -234,6 +257,7 @@ final class IslandPanel {
 
     func track(_ point: NSPoint, at time: TimeInterval) {
         if isOpen {
+            guard NSApp.modalWindow == nil else { return }
             let inside = editor.frame.contains(point)
                 || editor.childWindows?.contains(where: { $0.isVisible && $0.frame.contains(point) }) == true
             if inside {
@@ -245,6 +269,20 @@ final class IslandPanel {
             return
         }
 
+        if recordingActive() {
+            if model.mode != .live || !preview.isPresented {
+                model.mode = .live
+                resizePreview()
+            }
+            return
+        }
+        if model.mode == .live {
+            preview.dismiss(layout: model.layout)
+            model.mode = .compact
+            waitForExit = model.layout.trigger.contains(point)
+            if !Notebook.shared.error.isEmpty { expand() }
+            return
+        }
         let trigger = model.layout.trigger
         if waitForExit {
             if !trigger.contains(point) { waitForExit = false }

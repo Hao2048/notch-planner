@@ -1,0 +1,26 @@
+#!/bin/zsh
+set -euo pipefail
+cd "${0:A:h}"
+stage="$(mktemp -d "${TMPDIR:-/tmp}/notch-dmg.XXXXXX")"
+trap 'rm -rf -- "$stage"' EXIT
+app="$stage/image/待办提醒.app"
+bin="$app/Contents/MacOS/TodoReminder"
+resources="$app/Contents/Resources"
+mkdir -p "${bin:h}" "$resources" dist
+sdk=$(xcrun --sdk macosx --show-sdk-path)
+for arch in arm64 x86_64; do
+    swiftc -sdk "$sdk" -module-cache-path "${SWIFT_MODULE_CACHE:-$stage/modules}" -D DMG_BUILD \
+        -target "$arch-apple-macos14.0" -O -whole-module-optimization -module-name TodoReminder \
+        Sources/*.swift -o "$stage/$arch"
+done
+lipo -create "$stage/arm64" "$stage/x86_64" -output "$bin"
+lipo "$bin" -verify_arch arm64 x86_64
+cp Info.plist "$app/Contents/"
+cp LICENSE 使用说明.md 写入待办 "$resources/"
+codesign --force --sign - "$app"
+codesign --verify --deep --strict "$app"
+ln -s /Applications "$stage/image/Applications"
+hdiutil create -volname "Notch Planner" -srcfolder "$stage/image" -fs HFS+ -format UDZO "$stage/NotchPlanner.dmg"
+hdiutil verify "$stage/NotchPlanner.dmg"
+mv -f "$stage/NotchPlanner.dmg" dist/NotchPlanner.dmg
+(cd dist && shasum -a 256 NotchPlanner.dmg | tee NotchPlanner.dmg.sha256)

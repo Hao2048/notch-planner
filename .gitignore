@@ -32,3 +32,6 @@ xcuserdata/
 *.m4a
 便签名称.json
 *.csv
+
+# 发布产物
+/dist/

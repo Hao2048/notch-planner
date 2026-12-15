@@ -3,6 +3,9 @@ set -euo pipefail
 
 project_dir=${0:A:h}
 app_dir="$project_dir/待办提醒.app"
+if [[ "$project_dir" == *.app/Contents/Resources ]]; then
+    app_dir="${project_dir:h:h}"
+fi
 program="$app_dir/Contents/MacOS/TodoReminder"
 
 if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then

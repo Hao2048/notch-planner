@@ -31,7 +31,9 @@ struct BatchSheet: View {
             }
             HStack {
                 Button(copied ? "已复制 AI 写入指令" : "复制 AI 写入指令") {
-                    let script = Bundle.main.bundleURL.deletingLastPathComponent().appendingPathComponent("写入待办").path
+                    let helper = Bundle.main.url(forResource: "写入待办", withExtension: nil)
+                        ?? Bundle.main.bundleURL.deletingLastPathComponent().appendingPathComponent("写入待办")
+                    let script = helper.path
                     let quoted = "'" + script.replacingOccurrences(of: "'", with: "'\\''") + "'"
                     let prompt = """
                     请把我指定的事项整理成 JSON 数组，每条包含 title 和 priority。priority 使用 high、normal 或 low，任务标题具体可执行。有明确起止时间的日程要同时加 startAt 和 endAt。只有我明确给出提醒时间时才加 remindAt，使用带时区的 ISO 8601 时间。通过终端的标准输入一次交给下列程序，导入后直接加入日程和待办。

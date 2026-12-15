@@ -83,9 +83,14 @@ struct TodoStorage {
         if let path = ProcessInfo.processInfo.environment["TODO_REMINDER_HOME"], !path.isEmpty {
             directory = URL(fileURLWithPath: path, isDirectory: true)
         } else {
+            #if DMG_BUILD
+            directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+                .appendingPathComponent("NotchPlanner", isDirectory: true)
+            #else
             directory = Bundle.main.bundleURL
                 .deletingLastPathComponent()
                 .appendingPathComponent("数据", isDirectory: true)
+            #endif
         }
     }
 
